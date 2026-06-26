@@ -1,0 +1,188 @@
+name: Build FreeBSD Release
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build, for example v0.1.139. Leave empty for latest.'
+        required: false
+        type: string
+      force_build:
+        description: 'Rebuild even if this repository already has the release tag.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    name: Resolve upstream tag
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.upstream.outputs.tag }}
+      needs_build: ${{ steps.compare.outputs.needs_build }}
+    steps:
+      - name: Resolve upstream release tag
+        id: upstream
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh release view --repo Wei-Shaw/sub2api --json tagName --jq '.tagName')
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Failed to resolve upstream tag" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Upstream tag: $TAG"
+
+      - name: Check current release
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $UPSTREAM_TAG already exists"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Release $UPSTREAM_TAG does not exist yet"
+          fi
+
+      - name: Determine whether to build
+        id: compare
+        env:
+          EXISTS: ${{ steps.current.outputs.exists }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build }}
+        run: |
+          set -euo pipefail
+          if [ "$EXISTS" != "true" ] || [ "${FORCE_BUILD:-false}" = "true" ]; then
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build FreeBSD amd64 binary
+    needs: resolve
+    if: needs.resolve.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: Wei-Shaw/sub2api
+          ref: ${{ env.UPSTREAM_TAG }}
+          fetch-depth: 0
+
+      - name: Set release version
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+          echo "$VERSION" > backend/cmd/server/VERSION
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Version: $VERSION"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          check-latest: false
+          cache-dependency-path: backend/go.sum
+
+      - name: Verify Go version
+        run: |
+          go version
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm --dir frontend run build
+
+      - name: Build backend for FreeBSD amd64
+        run: |
+          set -euo pipefail
+          cd backend
+          COMMIT=$(git rev-parse HEAD)
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build \
+            -tags=embed \
+            -ldflags="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.Date=${DATE} -X main.BuildType=release" \
+            -trimpath \
+            -o ../sub2api \
+            ./cmd/server
+
+      - name: Package release files
+        run: |
+          set -euo pipefail
+          ARCHIVE="sub2api_${VERSION}_freebsd_amd64.tar.gz"
+          tar -czf "$ARCHIVE" sub2api LICENSE README.md
+          sha256sum "$ARCHIVE" > checksums.txt
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$UPSTREAM_TAG" --repo Wei-Shaw/sub2api --json body --jq '.body // ""' > upstream-notes.md
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<NOTES
+          FreeBSD amd64 binary for [Wei-Shaw/sub2api ${UPSTREAM_TAG}](https://github.com/Wei-Shaw/sub2api/releases/tag/${UPSTREAM_TAG}).
+
+          ## Installation
+
+          \`\`\`sh
+          tar -xzf ${ARCHIVE}
+          chmod +x sub2api
+          ./sub2api
+          \`\`\`
+
+          ---
+
+          ## Upstream Release Notes
+
+          NOTES
+          cat upstream-notes.md >> release-notes.md
+
+          if gh release view "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$UPSTREAM_TAG" "$ARCHIVE" checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
+            gh release create "$UPSTREAM_TAG" "$ARCHIVE" checksums.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Sub2API ${UPSTREAM_TAG} for FreeBSD amd64" \
+              --notes-file release-notes.md
+          fi
